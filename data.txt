@@ -1,0 +1,164 @@
+# Create the topic
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --create --topic events \
+  --partitions 6 --replication-factor 3 --bootstrap-server kafka1:19092
+
+# Terminal tab 1: producer
+cd ~/kafka-spark-lab && python3 producer.py
+
+# Terminal tab 2: Spark job
+cd ~/kafka-spark-lab
+docker exec spark-master /opt/spark/bin/spark-submit \
+  --master spark://spark-master:7077 \
+  --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1 \
+  --conf spark.jars.ivy=/tmp/.ivy \
+  --conf spark.driver.host=spark-master \
+  /opt/jobs/stream_job.py
+
+
+
+
+docker exec -it \
+spark-master /opt/spark/bin/spark-submit \
+--master spark://spark-master:7077 \
+--conf spark.driver.host=spark-master \
+/opt/jobs/00_hello.py
+
+
+-- consumer start
+docker exec -it kafka1 /opt/kafka/bin/kafka-console-consumer.sh \
+  --topic orders \
+  --bootstrap-server kafka1:19092
+
+
+
+
+
+
+## for delta table run of delta Table example
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.appName("delta-1-create").getOrCreate()
+spark.sparkContext.setLogLevel("WARN")
+
+path = "/tmp/checkpoints/delta/users"   # shared volume: master + both workers
+
+df = spark.createDataFrame(
+    [(1, "Asha", "Pune"), (2, "Ravi", "Delhi"), (3, "Meena", "Chennai")],
+    ["id", "name", "city"])
+
+df.write.format("delta").mode("overwrite").save(path)
+spark.read.format("delta").load(path).show()
+
+
+
+
+### READing files here
+dsubmit() {
+  docker exec -it spark-master /opt/spark/bin/spark-submit \
+    --master spark://spark-master:7077 \
+    --packages io.delta:delta-spark_2.12:3.2.0 \
+    --conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension \
+    --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog \
+    --conf spark.jars.ivy=/tmp/.ivy \
+    --conf spark.eventLog.enabled=true \
+    --conf spark.eventLog.dir=/tmp/spark-events \
+    /opt/jobs/$1
+}
+
+
+-- run with 
+dsubmit delta_Table_Example.py
+
+-- check the docker 
+docker exec spark-master ls -R /tmp/checkpoints/delta/users
+
+-- to read commit message
+docker exec spark-master sh -c 'cat /tmp/checkpoints/delta/users/_delta_log/*.json'
+
+
+##### information on the log message
+commitInfo	What happened ("operation":"WRITE", "mode":"Overwrite")
+protocol	Min reader/writer versions for this table
+metaData	Table id and schema (id, name, city)
+add	One per parquet file, with path, size and stats (numRecords, min/max values)
+
+# http://localhost:18080 check for the history of the application
+
+
+
+# after appending data again check 
+docker exec spark-master sh -c 'cat /tmp/checkpoints/delta/users/_delta_log/00000000000000000001.json'
+
+# below information
+commitInfo (Overwrite)	commitInfo ("mode":"Append", "readVersion":0)
+protocol + metaData	none, since the schema didn't change
+add × your original files	add × only the new files
+
+
+-- Parquet files can't be edited in place, so Delta handles a change by rewriting the affected files and recording that in the log. Save as ./jobs/step3_update_delete.py:
+
+
+### run this to see what happens here ( like read and write)
+docker exec spark-master sh -c 'cd /tmp/checkpoints/delta/users/_delta_log && grep -o "\"operation\":\"[A-Z ]*\"" *.json'
+
+
+
+# check number of files
+docker exec spark-master sh -c 'ls /tmp/checkpoints/delta/users/*.parquet | wc -l'
+
+
+/*
+UI shows 
+http://localhost:18080/
+
+Jobs tab: you'll see many more jobs than in steps 1 and 2. Read the descriptions. You should see phases like "Filtering files for UPDATE" (find which files contain id 2) and then a write phase that rewrites only those files.
+SQL tab: compare the scan node for the update with the full-table read at the end. The update scans only the files it needs, and the final read scans only the current files.
+Stages tab: a tiny number of tasks writing a tiny amount of data. This is the cost of Delta's file-rewrite model.
+
+
+*/
+
+
+## for the 4th delta table
+Version 1 still shows Zoya because the file holding her row was only removed from the log in version 3. It was never deleted from disk.
+history() is just the commitInfo line of each json, so it's your audit trail of who changed what and how.
+
+
+.option("timestampAsOf", "2026-12-03 19:50:00") -- this can be used to time travel
+
+
+
+# After merge see changes here
+docker exec spark-master sh -c 'grep -o "\"numTarget[A-Za-z]*\":\"[0-9]*\"" /tmp/checkpoints/delta/users/_delta_log/00000000000000000004.json'
+
+
+# files untouched here
+docker exec spark-master sh -c 'cd /tmp/checkpoints/delta/users/_delta_log && grep -oE "\"(add|remove)\":\{\"path\":\"[^\"]{0,30}" 00000000000000000004.json'
+
+
+Jobs tab: compare this app to step 3. Merge runs at least two phases: one that finds the files containing matches, and one that writes the merged result.
+SQL tab: open the merge query. You should see a join node (a hash or sort-merge join) between the target table scan and your 2-row source. This is the first step where the plan has a join.
+Stages tab: look at the Shuffle Read / Shuffle Write columns. A join needs data exchanged between executors, so shuffle only appears from this step on, even with this tiny data.
+
+
+
+# optimize 
+OPTIMIZE compacts many small active files into fewer, bigger ones.
+
+The metrics struct starts with numFilesAdded (1) and numFilesRemoved (your "before" number). Your table has no partitions and is tiny, so all the small active files get merged into one. The data doesn't change, only the file layout.
+
+{1, 4, {1025, 1025, 1025.0, 1, 1025}, {958, 980, 969.0, 4, 3876}, 1, NULL, NULL, 1, 4, 0, false, 0, 0, 1796446553401, 0, 4, 0, NULL, NULL, 3, 3}
+means
+
+Think of each parquet file as a notebook. Your writes (create, append, update, merge) each left small notebooks with a couple of rows in them. You had 4 active notebooks.
+OPTIMIZE did this:
+
+Looked at the log and found 4 small active files.
+Read all 4 and wrote the same rows into 1 new file.
+Committed version 5 to the log, saying "remove these 4 files, add this 1 file".
+It marked that commit dataChange=false, which tells readers the rows are identical and only the packaging changed.
+
+The data didn't change. A SELECT before and after gives the same rows.
+The old 4 files are still on disk. OPTIMIZE only changes what the log points to. That's why the physical file count went up by 1, and why VACUUM is a separate step.
+Why the total size shrank: every parquet file carries its own footer, schema and stats. Four files meant four copies of that overhead.
+Why it matters on real data: Spark needs roughly one task per file, and each file means a listing, an open and a footer read. Thousands of tiny files make queries slow even when the data is small. Compacting toward bigger files (the default target is about 1 GB) makes reads much faster.
